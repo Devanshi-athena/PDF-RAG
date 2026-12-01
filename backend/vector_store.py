@@ -134,6 +134,63 @@ class HFEmbeddingFunction:
             raise BackendError("Hugging Face embedding generation failed.", 502, "embedding_error") from error
 
 
+class OpenAICompatEmbeddingFunction:
+    """Embeddings from an OpenAI-compatible API (e.g. Cohere's or Gemini's free tier), with retries on rate limits.
+
+    Free tiers limit requests per minute, so a large PDF can hit the limit several times while indexing; the
+    retries wait up to about five minutes per batch (the provider's Retry-After is used when it sends one)
+    so a heavy upload slows down instead of failing."""
+
+    RETRY_DELAYS = (5, 10, 20, 40, 60, 60, 60)
+    MAX_RETRY_WAIT = 60
+
+    def __init__(self, model_name: str, api_key: str, base_url: str, dimensions: int = 0):
+        if not base_url:
+            raise BackendError("EMBEDDING_BASE_URL is required for EMBEDDING_BACKEND=openai.", 503, "embedding_not_configured")
+        if not api_key:
+            raise BackendError("EMBEDDING_API_KEY is required for EMBEDDING_BACKEND=openai.", 503, "embedding_not_configured")
+        self.model_name = model_name
+        self.api_key = api_key
+        self.base_url = base_url
+        self.dimensions = dimensions
+
+    def _request(self, texts: list[str]):
+        from .openai_compat import OpenAICompatError, embed
+
+        for attempt, delay in enumerate((*self.RETRY_DELAYS, None)):
+            try:
+                return embed(self.base_url, self.api_key, self.model_name, texts, dimensions=self.dimensions)
+            except OpenAICompatError as error:
+                if delay is None or error.status_code not in (429, 500, 502, 503, 504):
+                    raise
+                if error.retry_after:
+                    delay = min(error.retry_after, self.MAX_RETRY_WAIT)
+                print(f"[WARN] embedding API returned {error.status_code}; retrying in {delay}s (attempt {attempt + 1})")
+                time.sleep(delay)
+
+    def __call__(self, values: str | list[str]) -> list[list[float]]:
+        from .openai_compat import OpenAICompatError
+
+        texts = [values] if isinstance(values, str) else values
+        if not texts:
+            return []
+        try:
+            return HFEmbeddingFunction._convert_output(self._request(texts), len(texts))
+        except RuntimeError as error:
+            if not isinstance(error, OpenAICompatError):
+                raise BackendError(str(error), 502, "embedding_error") from error
+            if error.status_code == 429:
+                message = "The embedding API is rate limited or its free daily quota is used up. Try again later."
+            elif error.status_code in (401, 403):
+                message = "The embedding API rejected EMBEDDING_API_KEY. Check the key."
+            else:
+                message = f"Embedding request failed: {error}"
+            raise BackendError(message, error.status_code if error.status_code in (401, 403, 429) else 502, "embedding_error") from error
+        except Exception as error:
+            print(f"[ERROR] embedding request failed: {str(error)[:500]}")
+            raise BackendError("Embedding generation failed.", 502, "embedding_error") from error
+
+
 def embedding_text(chunk: dict) -> str:
     parts = [chunk.get("section_path") or "", chunk.get("table_header") or "", chunk["text"]]
     return "\n".join(part for part in parts if part)
@@ -156,6 +213,9 @@ class ThreadVectorStore:
         embedding_backend: str = "hf",
         reranker_model: str = "",
         embedding_provider: str = "",
+        embedding_base_url: str = "",
+        embedding_api_key: str = "",
+        embedding_dimensions: int = 0,
     ):
         root = Path(root)
         if client is None:
@@ -172,6 +232,9 @@ class ThreadVectorStore:
         self.embedding_backend = embedding_backend
         self.reranker_model = reranker_model
         self.embedding_provider = embedding_provider
+        self.embedding_base_url = embedding_base_url or os.getenv("EMBEDDING_BASE_URL", "")
+        self.embedding_api_key = embedding_api_key or os.getenv("EMBEDDING_API_KEY", "")
+        self.embedding_dimensions = embedding_dimensions
         self.embedding_batch_size = max(1, embedding_batch_size)
         self.embedding_workers = max(1, embedding_workers)
         self.collection = self.client.get_or_create_collection(name=f"thread_{thread_id.replace('-', '')}")
@@ -188,9 +251,14 @@ class ThreadVectorStore:
     def embedding_function(self):
         if self._embedding_function is None:
             backend = "hf" if self.embedding_backend == "hybrid" else self.embedding_backend
-            self._embedding_function = _shared_embedding_function(
-                self.embedding_model, self._token or os.getenv("HF_TOKEN", ""), backend, self.embedding_provider
-            )
+            if backend == "openai":
+                self._embedding_function = _shared_embedding_function(
+                    self.embedding_model, self.embedding_api_key, "openai", self.embedding_base_url, self.embedding_dimensions
+                )
+            else:
+                self._embedding_function = _shared_embedding_function(
+                    self.embedding_model, self._token or os.getenv("HF_TOKEN", ""), backend, self.embedding_provider
+                )
         return self._embedding_function
 
     @property
@@ -556,12 +624,18 @@ def _shared_reranker(model_name: str):
         return _RERANKERS[model_name]
 
 
-def _shared_embedding_function(model_name: str, token: str, backend: str = "hf", provider: str = ""):
-    key = (model_name, token, backend, provider)
+def _shared_embedding_function(model_name: str, token: str, backend: str = "hf", provider: str = "", dimensions: int = 0):
+    """`provider` is the HF provider, or the base URL when backend is "openai" (token is then that API's key)."""
+    key = (model_name, token, backend, provider, dimensions)
     with _EMBEDDING_FUNCTIONS_LOCK:
         function = _EMBEDDING_FUNCTIONS.get(key)
         if function is None:
-            function = LocalEmbeddingFunction(model_name) if backend == "local" else HFEmbeddingFunction(model_name, token, provider)
+            if backend == "local":
+                function = LocalEmbeddingFunction(model_name)
+            elif backend == "openai":
+                function = OpenAICompatEmbeddingFunction(model_name, token, provider, dimensions)
+            else:
+                function = HFEmbeddingFunction(model_name, token, provider)
             _EMBEDDING_FUNCTIONS[key] = function
             while len(_EMBEDDING_FUNCTIONS) > _EMBEDDING_FUNCTION_CACHE_LIMIT:
                 _EMBEDDING_FUNCTIONS.popitem(last=False)

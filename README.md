@@ -95,7 +95,7 @@ data/                   Runtime data (git-ignored): PDFs, Chroma index, structur
 | Backend | FastAPI, Uvicorn |
 | PDF reading | PyMuPDF (text, fonts, positions); text-layer PDFs only - no OCR |
 | Search index | ChromaDB (on disk) plus an in-memory NumPy vector index and BM25 keyword index |
-| Models | Hugging Face Inference Providers, configured in `.env` (see below) |
+| Models | Hugging Face Inference Providers, or free OpenAI-compatible APIs (Google Gemini, Groq, Cohere), configured in `.env` (see below) |
 
 ## Models
 
@@ -113,6 +113,33 @@ account's monthly included credits.
 
 Counting chapters, listing sections, finding where a topic is discussed and reading
 tables are done by code, not by a model.
+
+### Free setup (no Hugging Face credits)
+
+Any OpenAI-compatible API can replace Hugging Face, one part at a time. The free
+combination used for the live demo:
+
+| Role | Model | Provider (free tier) | Settings |
+|---|---|---|---|
+| Answers | `gemini-3.5-flash-lite` | Google AI Studio | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` |
+| Backup answers (used on rate limit / quota / overload) | `openai/gpt-oss-20b` | Groq | `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_API_KEY`, `LLM_FALLBACK_MODEL` |
+| Embeddings | `embed-v4.0` | Cohere (trial key) | `EMBEDDING_BACKEND=openai`, `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`, `EMBEDDING_BATCH_SIZE=96` |
+| Speech-to-text | `whisper-large-v3-turbo` | Groq | `ASR_BASE_URL`, `ASR_API_KEY`, `ASR_MODEL` |
+| Text-to-speech | browser `SpeechSynthesis` | the browser | none |
+
+Get the keys at https://aistudio.google.com/apikey, https://console.groq.com/keys and
+https://dashboard.cohere.com/api-keys,
+then copy `.env.example` to `.env` and replace the two placeholder keys. Free tiers
+have per-minute and per-day limits (see your project's limits in AI Studio and the Groq
+console); embedding requests wait and retry automatically on rate limits (using the provider's
+Retry-After when given), so large uploads slow down rather than fail. Model names
+change over time: if one is not available to your key, pick another from the
+provider's model list. Changing the embedding model requires re-uploading PDFs.
+
+Embeddings were benchmarked on a 114-page report (546 chunks) and a 464-page document (2,184
+chunks): Cohere's trial took 18 s and 4.3 min, Gemini's free tier about 5 min for the 114 pages.
+A Cohere trial key allows about 1,000 calls a month: an upload uses one call per 96 chunks and
+each question one call. Gemini embeddings (`gemini-embedding-001`, batch size 32) remain an option.
 
 ## Setup
 
@@ -217,6 +244,11 @@ All settings are read from `.env` by `backend/config.py`.
 | `HF_ASR_MODEL` | Speech-to-text model |
 | `HF_ASR_URL` | Speech-to-text endpoint |
 | `TEMPERATURE` | Answer randomness; default `0` |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI-compatible answer provider (e.g. Gemini). When set, replaces `HF_CHAT_MODEL`/`HF_PROVIDER` |
+| `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY` / `LLM_FALLBACK_MODEL` | Optional second provider tried once when the first returns 402/429/5xx |
+| `EMBEDDING_BACKEND=openai` + `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` | Embeddings from an OpenAI-compatible API; `EMBEDDING_MODEL` is the model name there |
+| `EMBEDDING_DIMENSIONS` | Optional smaller embedding size, if the provider supports it |
+| `ASR_BASE_URL` / `ASR_API_KEY` / `ASR_MODEL` | OpenAI-compatible speech-to-text (e.g. Groq Whisper) |
 
 **Retrieval and answer size**
 
@@ -293,12 +325,17 @@ FastAPI service and must be hosted somewhere Netlify's page can reach over HTTPS
 (for example Render, Railway, Fly.io or a Hugging Face Space).
 
 1. Deploy the backend with `uvicorn backend.main:app --host 0.0.0.0 --port $PORT` and
-   set the same variables as in `.env` (at least `HF_TOKEN`) in the host's environment
-   settings. CORS is open to all origins.
+   set the same variables as in `.env` (the free setup's keys, or `HF_TOKEN`) in the
+   host's environment settings. CORS is open to all origins.
 2. On Netlify set: base directory `frontend`, build command `npm run build`, publish
    directory `frontend/dist`, and the environment variable
    `VITE_API_URL=https://<your-backend-host>/api`. Redeploy after changing it, since
    Vite bakes the value in at build time.
+
+Render's free plan sleeps after 15 minutes without traffic (the first request then takes
+about a minute) and does not keep files across restarts or redeploys, so uploaded PDFs
+and threads can disappear. Before a demo, open `https://<backend>/api/health`, wait for
+it to answer, then upload the PDFs. It has 512 MB RAM: test the largest demo PDFs first.
 
 ## Troubleshooting
 
@@ -308,6 +345,9 @@ FastAPI service and must be hosted somewhere Netlify's page can reach over HTTPS
 | `Hugging Face rejected HF_TOKEN (401)` | Token missing, mistyped or revoked | Create a new token at https://huggingface.co/settings/tokens with the "Make calls to Inference Providers" permission. |
 | `... rate limited ...` (429) | Too many requests in a short time | Wait and retry; lower `EMBEDDING_WORKERS` for large PDFs. |
 | `HF_TOKEN is required for document embeddings` | `HF_TOKEN` not set | Add it to `.env` / the backend host's environment. |
+| `The language model is rate limited or its free daily quota is used up` | Free-tier limit reached on the answer provider | Wait a minute; set the `LLM_FALLBACK_*` provider; lower `LLM_WORKERS` and `MAX_UNITS_PER_REQUEST`. Daily limits reset at midnight Pacific (Gemini). |
+| `The embedding API is rate limited ...` | Free embedding limit still exceeded after about five minutes of retries, or the monthly trial calls are used up | Lower `EMBEDDING_WORKERS` to 1 and upload again; check usage in the Cohere dashboard. |
+| `... rejected the API key` / `EMBEDDING_API_KEY is required` | Key missing or wrong | Check the keys in `.env` / Render's Environment tab. |
 | Upload works locally but not on the live site | `VITE_API_URL` not set on Netlify, or backend asleep/down | Set `VITE_API_URL` and redeploy; check `GET /api/health` on the backend. |
 
 To save API credits, embeddings can run without the API: `pip install sentence-transformers`
@@ -318,8 +358,8 @@ The backend logs the full Hugging Face error for any other embedding failure
 
 ## Known limitations
 
-- Answer models are called through Hugging Face Inference Providers and use the
-  account's credits; there is no fully offline answer model.
+- Answer models are called through an API (Hugging Face credits, or a provider's free
+  tier with its rate limits); there is no fully offline answer model.
 - `novita` serves Llama-3.1-8B with a 16k-token context; keep the `*_CONTEXT_CHARS`
   limits near their defaults with that provider.
 - Images and charts are not read; figure questions use captions and surrounding text.

@@ -36,6 +36,17 @@ class BackendSettings:
     asr_model: str = "openai/whisper-large-v3-turbo"
     asr_url: str = "https://router.huggingface.co/hf-inference"
     hf_provider: str = ""
+    # OpenAI-compatible providers (Gemini, Groq, OpenRouter...); empty = Hugging Face, as before
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: str = ""
+    llm_fallback_model: str = ""
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_dimensions: int = 0
+    asr_base_url: str = ""
+    asr_api_key: str = ""
     chroma_dir: Path = Path("data/chroma")
     threads_file: Path = Path("data/threads.json")
     documents_dir: Path = Path("data/documents")
@@ -61,16 +72,26 @@ class BackendSettings:
     def from_env(cls) -> "BackendSettings":
         return cls(
             hf_token=os.getenv("HF_TOKEN", ""),
-            chat_model=os.getenv("HF_CHAT_MODEL", cls.chat_model),
+            chat_model=(os.getenv("LLM_MODEL", "").strip() or os.getenv("HF_CHAT_MODEL", cls.chat_model)),
             embedding_model=os.getenv("EMBEDDING_MODEL", cls.embedding_model),
             embedding_backend=(os.getenv("EMBEDDING_BACKEND", cls.embedding_backend).strip().casefold() or "hf"),
             reranker_model=os.getenv("RERANKER_MODEL", cls.reranker_model).strip(),
             analysis_model=os.getenv("HF_ANALYSIS_MODEL", cls.analysis_model).strip(),
             analysis_provider=os.getenv("HF_ANALYSIS_PROVIDER", cls.analysis_provider).strip(),
             embedding_provider=os.getenv("HF_EMBEDDING_PROVIDER", cls.embedding_provider).strip(),
-            asr_model=os.getenv("HF_ASR_MODEL", cls.asr_model),
+            asr_model=(os.getenv("ASR_MODEL", "").strip() or os.getenv("HF_ASR_MODEL", cls.asr_model)),
             asr_url=os.getenv("HF_ASR_URL", cls.asr_url),
             hf_provider=os.getenv("HF_PROVIDER", ""),
+            llm_base_url=os.getenv("LLM_BASE_URL", "").strip(),
+            llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
+            llm_fallback_base_url=os.getenv("LLM_FALLBACK_BASE_URL", "").strip(),
+            llm_fallback_api_key=os.getenv("LLM_FALLBACK_API_KEY", "").strip(),
+            llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),
+            embedding_base_url=os.getenv("EMBEDDING_BASE_URL", "").strip(),
+            embedding_api_key=os.getenv("EMBEDDING_API_KEY", "").strip(),
+            embedding_dimensions=_int_env("EMBEDDING_DIMENSIONS", 0, 0),
+            asr_base_url=os.getenv("ASR_BASE_URL", "").strip(),
+            asr_api_key=os.getenv("ASR_API_KEY", "").strip(),
             chroma_dir=Path(os.getenv("CHROMA_DIR", str(cls.chroma_dir))),
             threads_file=Path(os.getenv("THREADS_FILE", str(cls.threads_file))),
             documents_dir=Path(os.getenv("DOCUMENTS_DIR", str(cls.documents_dir))),

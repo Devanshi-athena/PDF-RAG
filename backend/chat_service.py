@@ -16,6 +16,7 @@ from .document_structure import (
 from .errors import BackendError
 from .ingestion import ingest_pdf
 from .models import Source, Thread
+from .openai_compat import OpenAICompatClient
 from .query_router import Route, route_query
 from .vector_store import ThreadVectorStore, query_terms, tokenize
 
@@ -85,6 +86,13 @@ class ChatService:
         with self._stores_lock:
             store = self._stores.get(thread_id)
             if store is None:
+                extra = {}
+                if getattr(self.settings, "embedding_backend", "hf") == "openai":
+                    extra = {
+                        "embedding_base_url": self.settings.embedding_base_url,
+                        "embedding_api_key": self.settings.embedding_api_key,
+                        "embedding_dimensions": self.settings.embedding_dimensions,
+                    }
                 store = self.vector_store_factory(
                     self.settings.chroma_dir,
                     thread_id,
@@ -96,6 +104,7 @@ class ChatService:
                     embedding_backend=getattr(self.settings, "embedding_backend", "hf"),
                     reranker_model=getattr(self.settings, "reranker_model", ""),
                     embedding_provider=getattr(self.settings, "embedding_provider", ""),
+                    **extra,
                 )
                 self._stores[thread_id] = store
                 if len(self._stores) > self._store_cache_limit:
@@ -119,6 +128,9 @@ class ChatService:
     def _hf_client(self, model: str | None = None):
         if self._client_initialized:
             return self.client  # injected client (tests)
+        base_url = getattr(self.settings, "llm_base_url", "")
+        if base_url:
+            return self._compat_client(base_url, getattr(self.settings, "llm_api_key", ""), "LLM_API_KEY")
         if not self.settings.hf_token:
             raise BackendError("HF_TOKEN is required for chat. Add it to .env.", 503, "llm_not_configured")
         provider = self._provider_for(model)
@@ -135,6 +147,40 @@ class ChatService:
                 client = InferenceClient(**kwargs)
                 self._clients[provider] = client
             return client
+
+    def _compat_client(self, base_url: str, api_key: str, key_name: str):
+        """OpenAI-compatible provider (Gemini, Groq, OpenRouter...) selected with LLM_BASE_URL."""
+        if not api_key:
+            raise BackendError(f"{key_name} is required when its base URL is set. Add it to .env.", 503, "llm_not_configured")
+        with self._stores_lock:
+            key = f"{base_url}|{api_key}"
+            client = self._clients.get(key)
+            if client is None:
+                client = OpenAICompatClient(base_url, api_key)
+                self._clients[key] = client
+            return client
+
+    def _fallback_client(self):
+        if self._client_initialized:
+            return None
+        base_url = getattr(self.settings, "llm_fallback_base_url", "")
+        if not base_url or not getattr(self.settings, "llm_fallback_model", ""):
+            return None
+        return self._compat_client(base_url, getattr(self.settings, "llm_fallback_api_key", ""), "LLM_FALLBACK_API_KEY")
+
+    def _chat_completion(self, model: str | None, **kwargs):
+        """Calls the answer model; on a rate limit, quota or outage error, retries once on LLM_FALLBACK_* if set."""
+        model = model or self.settings.chat_model
+        try:
+            return self._hf_client(model).chat_completion(model=model, **kwargs)
+        except BackendError:
+            raise
+        except Exception as error:
+            fallback = self._fallback_client()
+            if fallback is None or not _should_fall_back(error):
+                raise
+            print(f"[WARN] primary model failed ({str(error)[:200]}); using fallback {self.settings.llm_fallback_model}")
+            return fallback.chat_completion(model=self.settings.llm_fallback_model, **kwargs)
 
     def _ready_store(self, thread: Thread):
         """Return the thread's store, re-indexing indexes built by older versions from the saved PDF."""
@@ -836,8 +882,8 @@ class ChatService:
             started = time.perf_counter()
             parts = []
             try:
-                response = self._hf_client(model or self.settings.chat_model).chat_completion(
-                    model=model or self.settings.chat_model,
+                response = self._chat_completion(
+                    model,
                     messages=messages,
                     temperature=self.settings.temperature,
                     max_tokens=max_tokens,
@@ -880,8 +926,8 @@ class ChatService:
     def _complete(self, messages, max_tokens: int, model: str | None = None) -> str:
         started = time.perf_counter()
         try:
-            response = self._hf_client(model or self.settings.chat_model).chat_completion(
-                model=model or self.settings.chat_model,
+            response = self._chat_completion(
+                model,
                 messages=messages,
                 temperature=self.settings.temperature,
                 max_tokens=max_tokens,
@@ -978,6 +1024,17 @@ class PlainTextFilter:
         return work[1:]
 
 
+def _should_fall_back(error: Exception) -> bool:
+    status = getattr(error, "status_code", None)
+    if status is None:
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+    if status in (402, 429, 500, 502, 503, 504):
+        return True
+    text = str(error)
+    return any(marker in text for marker in ("402", "429", "503", "Payment Required", "RESOURCE_EXHAUSTED", "overloaded"))
+
+
 def _llm_error(error: Exception) -> BackendError:
     text = str(error)
     if "402" in text or "Payment Required" in text or "depleted" in text:
@@ -986,8 +1043,14 @@ def _llm_error(error: Exception) -> BackendError:
             402,
             "llm_quota",
         )
-    if "429" in text or "rate limit" in text.casefold():
-        return BackendError("The language model is rate limited right now. Try again in a moment.", 429, "llm_rate_limited")
+    if "429" in text or "rate limit" in text.casefold() or "RESOURCE_EXHAUSTED" in text:
+        return BackendError(
+            "The language model is rate limited or its free daily quota is used up. Try again in a minute.",
+            429,
+            "llm_rate_limited",
+        )
+    if text.startswith(("401", "403")) or "Unauthorized" in text or "API key not valid" in text:
+        return BackendError("The language model provider rejected the API key. Check LLM_API_KEY.", 401, "llm_unauthorized")
     return BackendError(f"Chat generation failed: {error}", 502, "llm_error")
 
 

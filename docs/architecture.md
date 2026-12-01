@@ -144,6 +144,13 @@ fewer than half the question's keywords, the service abstains without calling a 
 - Embeddings use `EMBEDDING_MODEL` on `HF_EMBEDDING_PROVIDER` (or locally).
 - Speech-to-text uses `HF_ASR_MODEL` at `HF_ASR_URL`.
 
+Any of these can instead use an OpenAI-compatible API (`backend/openai_compat.py`,
+plain `requests`): `LLM_BASE_URL` for answers (with an optional `LLM_FALLBACK_*`
+provider tried once on 402/429/5xx), `EMBEDDING_BACKEND=openai` for embeddings
+(retried for up to about five minutes per batch on 429/5xx, honouring Retry-After) and
+`ASR_BASE_URL` for speech-to-text. The free setup uses Google Gemini for answers, Cohere's
+trial key for embeddings and Groq for Whisper and backup answers.
+
 Quota (HTTP 402) and rate-limit (429) errors are reported to the user as clear messages.
 
 ## Grounding
