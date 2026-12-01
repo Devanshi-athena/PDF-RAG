@@ -9,6 +9,84 @@ reports, research papers and programme documents of hundreds of pages - and hand
 direct questions, multi-part questions, comparisons, analysis questions, structural
 questions ("how many chapters?", "list the annexes") and short or vague questions.
 
+- **Live demo (frontend):** https://pdf-rag-assistant-athena.netlify.app/
+- **Repository:** https://github.com/Devanshi-athena/PDF-RAG
+
+## Features
+
+- One PDF per thread, with its own chat history and isolated search index
+- Answers grounded only in the PDF, with `[Page N]` citations and a list of source pages
+- Streaming answers
+- Structural questions (counts, lists, table of contents, "where is X discussed?")
+  answered instantly from the detected document structure, without a model
+- Hybrid search (embeddings + BM25 keywords) with section-aware context expansion
+- Abstains ("I couldn't find that in the uploaded PDF.") instead of guessing
+- Voice questions (Whisper speech-to-text) and a Listen button (browser text-to-speech)
+- Every model and provider configurable from `.env`
+
+## End-to-end pipeline
+
+```mermaid
+flowchart TD
+    subgraph Frontend [React / Vite - Netlify]
+        U[User] -->|upload PDF| UP[Upload]
+        U -->|type or speak question| Q[Question box]
+    end
+
+    subgraph Ingestion [Backend: upload, once per PDF]
+        UP --> V[Validate PDF - size, text layer]
+        V --> X[pdf_service: PyMuPDF layout extraction<br/>clean headers/footers, join lines, rebuild tables]
+        X --> S[document_structure: chapters, sections, annexes,<br/>captions, tables, section roles]
+        S --> C[Section-aware chunks<br/>1000 chars, 150 overlap]
+        C --> E[Embeddings<br/>all-MiniLM-L6-v2 via HF API or local]
+        E --> DB[(ChromaDB collection per thread<br/>+ in-memory NumPy + BM25 index)]
+        S --> SJ[data/structure/thread_id.json]
+    end
+
+    subgraph Answering [Backend: every question]
+        Q -->|audio| ASR[Whisper on HF] --> Q
+        Q --> R[query_router: intent + mode]
+        R -->|count / list / lookup / locate| ST[Answer from structure - no model]
+        R -->|explain / compare / scoped / page / overview| SEC[Collect section or page text]
+        R -->|open question| H[Hybrid search: cosine + BM25, RRF fusion]
+        H --> AB{Relevant enough?}
+        AB -->|no| NF[I couldn't find that in the uploaded PDF.]
+        AB -->|yes| CB[context_builder: expand, de-duplicate, budget, page markers]
+        SEC --> CB
+        CB --> LLM[Llama-3.1-8B-Instruct via HF Inference Providers]
+        LLM -->|streamed answer + cited pages| OUT[Chat window]
+        ST --> OUT
+        NF --> OUT
+    end
+
+    DB --> H
+    SJ --> R
+```
+
+## Project structure
+
+```text
+backend/
+  main.py               FastAPI app and API routes
+  config.py             Reads all settings from .env
+  pdf_service.py        PDF validation and layout-aware text extraction (PyMuPDF)
+  document_structure.py Outline, sections, units, captions, tables, chunking
+  ingestion.py          Upload pipeline: extract -> structure -> chunk -> embed -> store
+  vector_store.py       ChromaDB + in-memory vector/BM25 index, embedding backends
+  query_router.py       Classifies questions (intent and mode)
+  context_builder.py    Builds the model context from search hits and sections
+  chat_service.py       Orchestrates answering, prompts, model calls, streaming
+  speech_service.py     Whisper speech-to-text
+  thread_store.py       Threads and chat history (JSON file)
+  models.py, errors.py  API schemas and error handling
+  tests/                Pytest suite (generated PDFs, fake models)
+frontend/
+  src/App.jsx           Chat UI, threads sidebar, upload, voice, streaming
+  src/styles.css        Styles
+docs/architecture.md    Detailed design notes
+data/                   Runtime data (git-ignored): PDFs, Chroma index, structure, threads
+```
+
 ## Stack
 
 | Part | Technology |
@@ -207,6 +285,36 @@ question type, abstention, source filtering, re-indexing, thread isolation and t
 The app lives in `backend/` and `frontend/`. `dump/` (git-ignored) holds archived
 material that the app does not use: the old Streamlit prototype, previous runtime
 data, obsolete tests and caches.
+
+## Deployment
+
+The frontend is a static Vite build and is hosted on Netlify. The backend is a separate
+FastAPI service and must be hosted somewhere Netlify's page can reach over HTTPS
+(for example Render, Railway, Fly.io or a Hugging Face Space).
+
+1. Deploy the backend with `uvicorn backend.main:app --host 0.0.0.0 --port $PORT` and
+   set the same variables as in `.env` (at least `HF_TOKEN`) in the host's environment
+   settings. CORS is open to all origins.
+2. On Netlify set: base directory `frontend`, build command `npm run build`, publish
+   directory `frontend/dist`, and the environment variable
+   `VITE_API_URL=https://<your-backend-host>/api`. Redeploy after changing it, since
+   Vite bakes the value in at build time.
+
+## Troubleshooting
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Hugging Face inference credits are exhausted for this token (402 Payment Required)` (older versions showed only `Hugging Face embedding generation failed.`) | The HF account behind `HF_TOKEN` has used up its monthly included Inference Providers credits. This affects embeddings **and** answers. | Add pre-paid credits at https://huggingface.co/settings/billing, or create a token on another account with credits and put it in `HF_TOKEN` (locally in `.env`, on the deployed backend in its environment settings), then restart the backend. |
+| `Hugging Face rejected HF_TOKEN (401)` | Token missing, mistyped or revoked | Create a new token at https://huggingface.co/settings/tokens with the "Make calls to Inference Providers" permission. |
+| `... rate limited ...` (429) | Too many requests in a short time | Wait and retry; lower `EMBEDDING_WORKERS` for large PDFs. |
+| `HF_TOKEN is required for document embeddings` | `HF_TOKEN` not set | Add it to `.env` / the backend host's environment. |
+| Upload works locally but not on the live site | `VITE_API_URL` not set on Netlify, or backend asleep/down | Set `VITE_API_URL` and redeploy; check `GET /api/health` on the backend. |
+
+To save API credits, embeddings can run without the API: `pip install sentence-transformers`
+and set `EMBEDDING_BACKEND=local` (or `hybrid`). Answers still need HF credits.
+
+The backend logs the full Hugging Face error for any other embedding failure
+(`[ERROR] embedding request failed: ...`).
 
 ## Known limitations
 

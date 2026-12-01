@@ -114,6 +114,23 @@ class HFEmbeddingFunction:
         except RuntimeError as error:
             raise BackendError(str(error), 502, "embedding_error") from error
         except Exception as error:
+            text = str(error)
+            if "402" in text or "Payment Required" in text or "depleted" in text:
+                raise BackendError(
+                    "Hugging Face inference credits are exhausted for this token (402 Payment Required). "
+                    "Add credits, use another HF_TOKEN, or set EMBEDDING_BACKEND=local.",
+                    402,
+                    "embedding_quota",
+                ) from error
+            if "429" in text or "rate limit" in text.casefold():
+                raise BackendError(
+                    "Hugging Face embeddings are rate limited right now. Try again in a moment.", 429, "embedding_rate_limited"
+                ) from error
+            if "401" in text or "Unauthorized" in text or "Invalid credentials" in text:
+                raise BackendError(
+                    "Hugging Face rejected HF_TOKEN (401). Check the token in .env.", 401, "embedding_unauthorized"
+                ) from error
+            print(f"[ERROR] embedding request failed: {text[:500]}")
             raise BackendError("Hugging Face embedding generation failed.", 502, "embedding_error") from error
 
 
